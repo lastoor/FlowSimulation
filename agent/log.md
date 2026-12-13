@@ -1,5 +1,13 @@
 # Agent Log
 
+## 2026-12-13 (3-D ensemble and refined inlet search)
+- Added the 3-D ensemble CLI and a bounded multistart search for the fastest sampled advective trajectory. Kept every regular-grid winner; reported alternate starts, within-cell analytic curves, and reverse-search checks.
+- Tested ten 80 × 80 × 100 fields with seeds 123–132. Added analytic, nonnested search, alternative-path, input-validation and CLI tests. See README for reproducible settings and sampling limits.
+
+## 2026-12-13 (3-D Darcy / Pollock reference)
+- Added the CPU 3-D benchmark, full staggered pore velocities, center-to-plane travel times, optional source-mask tracking, and reproducible NPZ export. The existing 2-D functions remain available with lazy top-level package imports.
+- Checked uniform, layered, and heterogeneous media, conservation, reversed tracking, corner crossings, dense summaries and CLI output. GPU and PETSc are not needed for the 3-D reference.
+
 ## 2026-11-06 (solid regions and PDF bounds)
 - Filled source and sample regions on the three maps, removed spatial-region graphics from the histogram, and saved maps with tight PDF bounds so colorbar tick labels remain visible.
 - Regenerated the four PDFs from saved data and visually checked the filled overlays, histogram legend, and colorbar ticks before committing.

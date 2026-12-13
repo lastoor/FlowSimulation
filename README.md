@@ -1,8 +1,138 @@
 # FlowSimulation
 
-FlowSimulation is a Python-based workflow for 2D flow simulation and trajectory analysis on heterogeneous conductivity fields.
+FlowSimulation includes a 2-D flow and trajectory workflow and a CPU 3-D Darcy/Pollock reference solver for heterogeneous aquifers.
 
-## What it does
+## 3-D Darcy flow and travel-time benchmark
+
+Run from the repository root with NumPy and SciPy >= 1.12. The 3-D CLI
+does not require PETSc, Numba, Taichi or a GPU. Coordinates start at zero.
+Cell arrays use **(z, y, x)** order, while spacing and particle positions
+use **(x, y, z)**. Use consistent length and time units throughout.
+
+```bash
+python scripts/run_3d.py --shape 8 10 18 --spacing 1 1 1 \
+  --seed 123 --std 0.55 --correlation-length 1.8 --porosity 0.3 \
+  --head-left 1 --head-right 0 --output output/reference3d.npz
+
+# Same field, 64 x 64 subgrid per inlet face: 327,680 area-uniform launches.
+# Retain all arrival data but only the fastest sampled trajectory.
+python scripts/run_3d.py --shape 8 10 18 --seed 123 --std 0.55 \
+  --correlation-length 1.8 --launch-factor 64 --summary-only \
+  --output output/dense3d.npz
+
+python -m unittest tests.test_flow3d
+```
+
+The generator smooths independent Gaussian noise along all three axes with
+a Gaussian filter (reflecting extension); the specified correlation length
+sets the target Gaussian covariance scale, not an exact finite-grid
+covariance. It centers the sample and rescales its natural-log standard
+deviation before exponentiation. Use `--std 0` for unit conductivity, or
+`--k-field my_conductivity.npy` to supply a positive scalar K array instead.
+This generator is **not** the legacy 2-D fBm generator.
+
+The solver imposes fixed heads at the two **outer x faces** with half-cell
+transmissibilities and zero normal flux on the other four boundaries. It
+uses a seven-point finite-volume matrix with harmonic face conductivities
+and Jacobi-preconditioned conjugate gradients. Flow must be from higher
+left to lower right head. Reported `q` is Darcy flux density; `v=q/porosity`
+is pore velocity with spatially constant porosity. Pollock trajectories
+integrate a componentwise affine velocity inside each cell, crossing the
+earliest face analytically. This is advection, not a model of dispersion.
+
+```python
+import numpy as np
+from simulation.flow3d import run_case, track_particles, travel_time_grid
+
+case = run_case(shape=(8, 10, 18), seed=123, std=.55, correlation_length=1.8)
+sample = track_particles(case, [[0., 2.25, 3.1]], save_paths=True)
+mask = np.zeros_like(case["head"], dtype=bool)
+mask[:, :, 0] = True
+times, status = travel_time_grid(case, reverse=True, source_mask=mask)
+```
+
+The CPU face-mode `simulation.particle_tracking.first_arrival_time_grid`
+also accepts 3-D `logk_field`, `source_mask` and the face arrays below.
+The legacy tracking package still imports Numba. A source-cell **mask**
+returns zero inside its marked cells and stops on entry into the first
+marked cell. It differs from tracking to the physical inlet plane, which
+includes a half-cell transit for the first column in uniform flow.
+
+### 3-D archive (NPZ, no pickle)
+
+- `k_field`, `logk_field`, `head`, `arrival_time`, `exit_time`:
+  `(nz, ny, nx)`. The times are from the x=0 plane to each center
+  (backtracking) and from each center to the outlet, respectively.
+- `x_faces`, `y_faces`, `z_faces`: increasing 1-D coordinates. The
+  `qx/vx`, `qy/vy`, `qz/vz` pairs are full staggered arrays shaped
+  `(nz, ny, nx+1)`, `(nz, ny+1, nx)`, `(nz+1, ny, nx)`.
+- `release_xyz`, `outlet_xyz` (last position on failure), `travel_time`,
+  `status`: one entry per launch, with y varying fastest. `fastest_id`
+  indexes the earliest finite entry, or is -1 if none reached the outlet.
+  `fastest_path_xyz/time` contain the corresponding cell crossings.
+  Without `--summary-only`, slice `trajectory_xyz` and `trajectory_time`
+  from `trajectory_offsets[i]` to `trajectory_offsets[i+1]` for launch i.
+- Status codes in `status`, `arrival_status`, `exit_status`: 0 reached,
+  1 stagnant, 2 outside or wrong boundary, 4 step limit, 5 initially
+  in a source mask. Failed times are infinite.
+- `inflow`, `outflow`, `relative_imbalance`, `max_abs_divergence` and
+  `all_vx_positive` help check conservation and whether x is strictly
+  increasing along each path. The tracker allows local flow reversal;
+  an x-layered solver may not.
+
+The fastest sampled path is not guaranteed to be the continuum minimum.
+The releases are uniform in area, **not** a discharge-weighted population.
+The reference solver is for moderate CPU grids; for a large launch count,
+use `--summary-only` to process in batches. The output is not a
+high-resolution continuum ground truth: compare trackers using the same
+face interpolation, velocities, launch sites, and terminal planes.
+
+### Comparing fastest sampled paths across realizations
+
+For ten independent 80 × 80 × 100 cell fields, from the repository root:
+
+```bash
+OPENBLAS_NUM_THREADS=1 python scripts/run_3d_ensemble.py \
+  --shape 80 80 100 --seed 123 --count 10 --std .55 --correlation-length 1.8 \
+  --factors 1 4 8 --basins 64 --refinements 6 --separation 5 \
+  --output-dir output/ensemble3d
+python -m unittest tests.test_flow3d tests.test_fastest3d
+```
+
+This uses unit cells, boundary heads 1 and 0, and porosity 0.3. For seed
+`s`, `flow_s.npz` holds the Darcy solution and generator parameters, not
+center travel-time maps. The companion `pt_s.npz` holds the search results:
+
+- `grid_factors`, `grid_counts`, `grid_times` and `grid_winners_xyz` describe
+  each independent inlet subgrid. Factor f tests f × f subface centers on
+  every inlet face. These grids are **not nested**: a finer one can miss
+  a fast launch. The defaults test 6,400 + 102,400 + 409,600 positions.
+- Start the local search at every grid winner, then add fast 3 × 3 local
+  minima at least one inlet cell from previously selected points, up to
+  64 starts. Test a 5 × 5 neighborhood at each step, retaining the current
+  best and excluding out-of-domain and exact wall points. At refinement
+  r = 1,…,6 the spacing is 1/(8 × 3^r) cells. `refinement_times` records
+  the best time so far; `n_launched` and `n_arrived` count evaluations
+  across the grids and refinements, excluding trajectory replay.
+- `fastest_path_xyz`, `fastest_path_time` and `fastest_path_speed` use eight
+  analytic time subintervals per face crossing; the final time is the
+  fastest sampled arrival. Speed at a crossing uses the next cell, except
+  at the outlet. `fastest_crossing_xyz` and `fastest_crossing_time` are the
+  raw Pollock crossings. `reverse_start_error` and
+  `reverse_relative_time_error` check backward replay.
+- If `has_alternative`, the corresponding `alternative_*` arrays are for
+  the fastest tested launch at least five cell widths away on the inlet.
+  This diagnoses near ties between starts, not separation along the full
+  trajectory. A small last refinement change does not exclude an untested,
+  faster corridor elsewhere.
+
+For an existing 3-D solution, use
+`from simulation.flow3d.fastest import fastest_inlet` and call
+`fastest_inlet(case)` with a `solve_flow` result. This reference is purely
+advective; a Finsler path that can move across streamlines need not
+coincide with any of these trajectories.
+
+## What the 2-D workflow does
 - Generates log-hydraulic conductivity fields with fractional Brownian motion (fBm)
 - Solves hydraulic head using PETSc
 - Computes face-centered Darcy velocity fields
