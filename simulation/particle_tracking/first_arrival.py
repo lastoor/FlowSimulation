@@ -112,11 +112,27 @@ def first_arrival_time_grid(params):
 
     Particles are released at cell centers and tracked backward with Pollock
     stepping through the reversed velocity field. Unreached cells are reported
-    as ``np.inf``.
+    as ``np.inf``. For 3-D fields use full x/y/z face velocities in
+    (z,y,x) order; the 3-D implementation is CPU only.
     """
     method = params.get("method", "pollock")
     if method != "pollock":
         raise ValueError("first_arrival_time_grid currently supports method='pollock' only.")
+
+    if np.ndim(params["logk_field"]) == 3:
+        from ..flow3d import travel_time_grid
+
+        if params.get("backend", "cpu") != "cpu" or params.get("velocity_location", "face") != "face":
+            raise ValueError("3-D first arrival requires CPU Pollock with face velocities")
+        shape = np.shape(params["logk_field"])
+        mask = np.asarray(params["source_mask"], dtype=bool)
+        if mask.shape != shape:
+            raise ValueError("source_mask and logk_field must have the same shape")
+        max_steps = params.get("max_steps", 4 * int(np.prod(shape)) + 1)
+        arrival, status = travel_time_grid(params, reverse=True, source_mask=mask,
+                                           max_steps=max_steps)
+        return dict(arrival_time=arrival, status=status, backend="cpu", method=method,
+                    velocity_location="face", max_steps=max_steps)
 
     backend = params.get("backend", "gpu")
     if backend not in ("cpu", "gpu"):
